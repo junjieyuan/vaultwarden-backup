@@ -59,11 +59,18 @@ pub fn create(
     // on its own; the data directory's contents sit directly at the archive
     // root.
     {
+        // The entry's mode comes from the source database, not from the
+        // snapshot (whose permissions are a scratch artifact): a vaultwarden
+        // database is typically 0600, and the archive must preserve that.
+        // Fall back to 0644 when the source cannot be stat'ed.
+        let db_mode = fs::metadata(source.join(DB_FILENAME))
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0o644);
         let mut snap_file = fs::File::open(snapshot)
             .with_context(|| format!("open snapshot {}", snapshot.display()))?;
         let mut header = tar::Header::new_ustar();
         header.set_size(snap_len);
-        header.set_mode(0o644);
+        header.set_mode(db_mode);
         // Same ownership convention as the file entries: the snapshot's
         // uid/gid are recorded so a root restore reproduces them.
         header.set_uid(u64::from(snap_meta.uid()));
@@ -131,10 +138,40 @@ mod tests {
         assert_eq!(entry.header().uid().unwrap(), u64::from(snap_meta.uid()));
         assert_eq!(entry.header().gid().unwrap(), u64::from(snap_meta.gid()));
         assert_eq!(entry.header().mtime().unwrap(), want);
+        // No `db.sqlite3` in the source here: the mode falls back to 0644.
+        assert_eq!(entry.header().mode().unwrap(), 0o644);
         // The payload is intact under the preserved header.
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"snapshot payload");
+    }
+
+    #[test]
+    fn db_entry_mode_comes_from_the_source_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        let snap = work.join("snap.db");
+        fs::write(&snap, b"snapshot payload").unwrap();
+
+        let src = work.join("src");
+        fs::create_dir(&src).unwrap();
+        // A vaultwarden-typical 0600 database: the entry must carry that
+        // mode, not the hardcoded 0644 it used to.
+        let db = src.join("db.sqlite3");
+        fs::write(&db, b"rawdb").unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let final_path = create(work, "vault.tgz", &snap, &src).unwrap();
+        let bytes = fs::read(&final_path).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let mut archive = tar::Archive::new(&decoded[..]);
+        let mut entries = archive.entries().unwrap();
+        let entry = entries.next().unwrap().unwrap();
+        assert_eq!(entry.path().unwrap().to_string_lossy(), "db.sqlite3");
+        assert_eq!(entry.header().mode().unwrap(), 0o600);
     }
 
     #[test]
