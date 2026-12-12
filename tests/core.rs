@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use vwb::{DatabaseType, Delivered, EncryptionType, RetentionPeriod, Target};
 
@@ -521,6 +522,97 @@ fn live_wal_source_still_backs_up() {
         )
         .unwrap();
     assert_eq!(n, 0);
+}
+
+/// Child mode of `another_process_holding_wal_still_backs_up`: hold the
+/// database open with committed WAL content until the parent creates
+/// `<marker>/stop` (or 60 s pass, so a wedged parent cannot orphan it).
+/// The parent re-executes this test binary with
+/// `VWB_TEST_WAL_HOLDER_DB` set; without it, the test is a no-op.
+#[test]
+fn wal_holder_child() {
+    let Ok(db) = std::env::var("VWB_TEST_WAL_HOLDER_DB") else {
+        return;
+    };
+    let marker = std::env::var("VWB_TEST_WAL_HOLDER_MARKER").unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // A committed write lands in the WAL; holding the connection open
+    // keeps `-wal`/`-shm` on disk (no checkpoint, no removal).
+    conn.execute("INSERT INTO notes(body) VALUES ('from-child')", ())
+        .unwrap();
+    fs::write(Path::new(&marker).join("ready"), b"1").unwrap();
+    for _ in 0..1_200 {
+        if Path::new(&marker).join("stop").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn another_process_holding_wal_still_backs_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = make_sample_source(root);
+    let src_db = src.join(DB);
+    let out = root.join("out");
+
+    // The production shape: a separate process (vaultwarden itself) holds
+    // the database open with live WAL content while the backup runs.
+    let marker = root.join("holder");
+    fs::create_dir(&marker).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--nocapture")
+        .arg("--exact")
+        .arg("wal_holder_child")
+        .env("VWB_TEST_WAL_HOLDER_DB", &src_db)
+        .env("VWB_TEST_WAL_HOLDER_MARKER", &marker)
+        .spawn()
+        .unwrap();
+    // Wait for the child to commit and hold the database, with a cap so a
+    // wedged child fails this test instead of hanging the suite.
+    let ready = marker.join("ready");
+    for _ in 0..600 {
+        if ready.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready.exists(), "the holder child never signalled ready");
+    // The scenario is real only while the WAL is on disk.
+    assert!(
+        src.join(format!("{DB}-wal")).exists(),
+        "the child must leave a live WAL behind"
+    );
+
+    let delivered = vwb::run(
+        src,
+        vec![Target::Local { dir: out }],
+        "n".into(),
+        DatabaseType::Sqlite,
+        EncryptionType::None,
+        Vec::new(),
+        RetentionPeriod::Unlimited,
+    )
+    .unwrap();
+
+    // Stop the child and reap it before asserting on the snapshot.
+    fs::write(marker.join("stop"), b"1").unwrap();
+    assert!(child.wait().unwrap().success());
+    let entries = unpack(local_delivered(&delivered[0]));
+    let snap_db = root.join("snap.sqlite3");
+    fs::write(&snap_db, &entries["db.sqlite3"]).unwrap();
+    let conn = rusqlite::Connection::open(&snap_db).unwrap();
+    let bodies: Vec<String> = conn
+        .prepare("SELECT body FROM notes ORDER BY body")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    // Both the fixture row and the child's committed write are in the
+    // snapshot: the online backup folded the WAL the child holds open.
+    assert_eq!(bodies, vec!["from-child".to_string(), "one".to_string()]);
 }
 
 // A 20-char UTC stamp well past any retention window, used to seed an
