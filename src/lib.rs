@@ -359,9 +359,8 @@ pub fn run(
         bail!("{}", failures[0])
     } else {
         bail!(
-            "delivery failed for {} of {} target(s): {}",
+            "delivery failed for {} target(s): {}",
             failures.len(),
-            failures.len() + delivered.len(),
             failures.join("; ")
         )
     }
