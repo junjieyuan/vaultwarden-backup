@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, DatabaseName, OpenFlags};
+use rusqlite::{Connection, OpenFlags, backup::NO_PROGRESS};
 
 use crate::{DB_FILENAME, DatabaseType};
 
@@ -46,7 +46,7 @@ fn backup_sqlite(src_db: &Path, dst: &Path) -> Result<()> {
         fs::remove_file(dst).with_context(|| format!("remove stale {}", dst.display()))?;
     }
 
-    match src.backup(DatabaseName::Main, dst, None) {
+    match src.backup("main", dst, NO_PROGRESS) {
         Ok(()) => Ok(()),
         Err(e) => {
             let msg = e.to_string();
