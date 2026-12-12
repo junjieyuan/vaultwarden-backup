@@ -341,6 +341,103 @@ fn gpg_recipient_produces_gpg_and_no_plaintext() {
     assert!(entries.contains_key("config.json"));
 }
 
+/// Generate a key in `gnupg_home` with `gpg --quick-gen-key` and return its
+/// primary fingerprint. `extra_args` are passed to gpg before the command
+/// (e.g. `--faked-system-time` to mint an already-expired key).
+fn quick_gen_key(
+    gnupg_home: &Path,
+    uid: &str,
+    usage: &str,
+    expire: &str,
+    extra_args: &[&str],
+) -> String {
+    let mut args = vec!["--batch", "--pinentry-mode", "loopback", "--passphrase", ""];
+    args.extend_from_slice(extra_args);
+    args.extend_from_slice(&["--quick-gen-key", uid, "default", usage, expire]);
+    let out = std::process::Command::new("gpg")
+        .args(&args)
+        .env("GNUPGHOME", gnupg_home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "keygen: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fingerprint_of(gnupg_home.to_path_buf()).unwrap()
+}
+
+#[test]
+fn gpg_expired_recipient_fails_before_any_backup_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = make_sample_source(root);
+    let target = root.join("out");
+
+    // A key generated at faked time 2020-01-01 with a 1-day expiry: truly
+    // expired in real time, so `gpg --list-keys` reports validity `e` and
+    // `gpg --encrypt` would refuse it — after a full backup run. The
+    // preflight must catch it before any work.
+    let g1 = root.join("g1");
+    fs::create_dir_all(&g1).unwrap();
+    let fpr = quick_gen_key(
+        &g1,
+        "Expired <expired@example.com>",
+        "default",
+        "1d",
+        &["--faked-system-time", "20200101T000000"],
+    );
+
+    let mut cmd = backup_cmd(&src, &target, "enc-exp", "openpgp", &[&fpr]);
+    cmd.env("GNUPGHOME", &g1);
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success(),
+        "an expired recipient must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("expired"),
+        "stderr must name the state: {stderr}"
+    );
+    // The recipient check runs before the targets are even prepared.
+    assert!(
+        !target.exists(),
+        "no backup work may happen for an unusable recipient"
+    );
+}
+
+#[test]
+fn gpg_recipient_without_encryption_fails_before_any_backup_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = make_sample_source(root);
+    let target = root.join("out");
+
+    // A sign-only key: no encryption subkey at all, so `gpg --encrypt`
+    // would fail with "unusable public key" — after a full backup run.
+    let g1 = root.join("g1");
+    fs::create_dir_all(&g1).unwrap();
+    let fpr = quick_gen_key(&g1, "Sign Only <sign@example.com>", "sign", "never", &[]);
+
+    let mut cmd = backup_cmd(&src, &target, "enc-signonly", "openpgp", &[&fpr]);
+    cmd.env("GNUPGHOME", &g1);
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success(),
+        "a key without encryption must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("encryption subkey"),
+        "stderr must explain why: {stderr}"
+    );
+    assert!(
+        !target.exists(),
+        "no backup work may happen for an unusable recipient"
+    );
+}
+
 #[test]
 fn gpg_uppercase_fingerprint_works() {
     let tmp = tempfile::tempdir().unwrap();

@@ -71,7 +71,7 @@ its environment variable; the command line wins.
 | `--database-type` | `VWB_DATABASE_TYPE` | database type; only `sqlite` is supported |
 | `--encryption-type` | `VWB_ENCRYPTION_TYPE` | encryption type: `none` (plaintext) or `openpgp`; the choice is explicit so a run can never silently come out unencrypted |
 | `--retention-period` | `VWB_RETENTION_PERIOD` | how long to keep previous archives, **required** and always supplied; exactly `unlimited` (keep everything) or a positive integer followed by `d` (days) or `h` (hours), e.g. `14d`, `72h`; see **Retention** |
-| `--recipient` | `VWB_RECIPIENTS` | OpenPGP **40-hex-digit fingerprint** (short keyids are rejected; primary or subkey) — repeat `--recipient`, or comma-separate (`A,B`); `VWB_RECIPIENTS` is also comma-separated; **required** with `--encryption-type openpgp`, **forbidden** with `none`; public key must be in the local gpg keyring; see **Encryption** |
+| `--recipient` | `VWB_RECIPIENTS` | OpenPGP **40-hex-digit fingerprint** (short keyids are rejected; primary or subkey) — repeat `--recipient`, or comma-separate (`A,B`); `VWB_RECIPIENTS` is also comma-separated; **required** with `--encryption-type openpgp`, **forbidden** with `none`; public key must be in the local gpg keyring and usable for encryption; see **Encryption** |
 
 ### Type/value cross-checks
 
@@ -264,8 +264,10 @@ variable.
 - The public key must already be in the **local gpg keyring** of the user
   running the backup (`gpg --import recipient.pub`). The tool only takes
   fingerprints and invokes the system `gpg`; it never handles key material
-  itself. Recipients are verified up front, so a typo fails before any
-  backup work and writes nothing.
+  itself. Recipients are verified up front — an unknown fingerprint, an
+  expired/revoked/invalid key, or a key with no usable encryption subkey
+  all fail before any backup work and write nothing, instead of costing a
+  full archive run that `gpg --encrypt` would then reject.
 - With recipients, the output is `<name>-<timestamp>.tgz.gpg`; the
   plaintext `.tgz` is deleted once encryption succeeded and never lingers,
   even on failure.
