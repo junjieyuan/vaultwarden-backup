@@ -7,7 +7,8 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use vwb::{DatabaseType, Delivered, EncryptionType, RetentionPeriod, Target};
@@ -200,6 +201,66 @@ fn delivered_archive_is_owner_only() {
     let out = local_delivered(&delivered[0]);
     let mode = fs::metadata(out).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn archive_carries_directory_entries_with_source_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = root.join("data");
+    fs::create_dir_all(&src).unwrap();
+    // A run needs a database in the source.
+    let conn = rusqlite::Connection::open(src.join(DB)).unwrap();
+    conn.execute_batch("CREATE TABLE t(v TEXT)").unwrap();
+    drop(conn);
+    // A 0700 directory and an empty directory: both must survive as
+    // directory entries, the first with the source's mode.
+    let secrets = src.join("secrets");
+    fs::create_dir(&secrets).unwrap();
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o700)).unwrap();
+    let secrets_meta = fs::metadata(&secrets).unwrap();
+    let empty = src.join("empty-dir");
+    fs::create_dir(&empty).unwrap();
+
+    let target = root.join("out");
+    let delivered = vwb::run(
+        src,
+        vec![Target::Local {
+            dir: target.clone(),
+        }],
+        "dirs".into(),
+        DatabaseType::Sqlite,
+        EncryptionType::None,
+        Vec::new(),
+        RetentionPeriod::Unlimited,
+    )
+    .unwrap();
+
+    let out = local_delivered(&delivered[0]);
+    let bytes = fs::read(out).unwrap();
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(&bytes[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    let mut archive = tar::Archive::new(&decoded[..]);
+    let mut saw_secrets = false;
+    let mut saw_empty = false;
+    for entry in archive.entries().unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.path().unwrap().to_string_lossy().to_string();
+        if name == "secrets" {
+            saw_secrets = true;
+            assert_eq!(entry.header().entry_type(), tar::EntryType::Directory);
+            assert_eq!(entry.header().mode().unwrap(), 0o700);
+            assert_eq!(entry.header().uid().unwrap(), u64::from(secrets_meta.uid()));
+            assert_eq!(entry.header().gid().unwrap(), u64::from(secrets_meta.gid()));
+        } else if name == "empty-dir" {
+            saw_empty = true;
+            assert_eq!(entry.header().entry_type(), tar::EntryType::Directory);
+        }
+    }
+    assert!(saw_secrets, "the 0700 directory must be an entry");
+    assert!(saw_empty, "the empty directory must be an entry");
 }
 
 #[test]

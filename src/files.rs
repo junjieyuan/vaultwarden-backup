@@ -1,5 +1,7 @@
 //! Everything except the database: stream every regular file under the source
-//! directory into the archive.
+//! directory into the archive, with a zero-byte directory entry for every
+//! directory (mode/ownership/mtime preserved; empty directories included —
+//! they would otherwise be lost).
 //!
 //! The database file and its `-wal`/`-shm` sidecars are skipped because the
 //! online snapshot already includes any WAL contents — copying them would
@@ -17,9 +19,14 @@ use tar::Builder;
 /// directory's contents directly at the archive root (no top-level
 /// directory).
 ///
+/// Every directory becomes a directory entry before its children, so the
+/// restore reproduces each directory's mode/ownership/mtime and empty
+/// directories survive the round trip. The archive root itself is not an
+/// entry: the flat layout's `tar -x -C <data dir>` provides it.
+///
 /// Skips `db_name` and its `-wal`/`-shm` sidecars at the source root (the
-/// database path owns the `db.sqlite3` entry), and skips symlinks, other
-/// special files, and empty directories with a warning on stderr.
+/// database path owns the `db.sqlite3` entry), and skips symlinks and other
+/// special files with a warning on stderr.
 ///
 /// Traversal is iterative (an explicit entry stack): expanding a directory
 /// pushes its children onto the stack in reverse name order so `pop()`
@@ -39,11 +46,20 @@ pub fn write<W: std::io::Write>(builder: &mut Builder<W>, src: &Path, db_name: &
             continue;
         }
         if file_type.is_dir() {
-            // An empty directory carries no data; skipping it loses nothing.
-            if fs::read_dir(&path)?.next().is_none() {
-                eprintln!("warning: skipping empty directory {}", path.display());
-                continue;
-            }
+            // A directory entry (zero bytes, type flag only): without it the
+            // restore would create the directory with default permissions —
+            // looser than the source — and empty directories would not exist
+            // at all. The entry is cheap (one 512-byte header).
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(meta.permissions().mode() & 0o7777);
+            header.set_uid(u64::from(meta.uid()));
+            header.set_gid(u64::from(meta.gid()));
+            header.set_mtime(mtime_of(&meta, &path)?);
+            builder
+                .append_data(&mut header, &arc_name, std::io::empty())
+                .with_context(|| format!("append directory {}", arc_name))?;
             push_children(&mut stack, &arc_name, &path, db_name)?;
         } else if file_type.is_file() {
             let mut file =
@@ -195,7 +211,7 @@ mod tests {
         // A *nested* file named like the database is not the database: the
         // db-skip applies to the source root only.
         fs::write(sub.join("db.sqlite3"), b"nested").unwrap();
-        // An empty directory should be skipped with a warning, not an error.
+        // An empty directory: archived as a directory entry, not lost.
         let empty = d.join("empty");
         fs::create_dir(&empty).unwrap();
         // A symlink should be skipped, not followed.
@@ -210,12 +226,14 @@ mod tests {
                 "a.txt",
                 "b.txt",
                 "db.sqlite3-notes",
+                "empty",
+                "sub",
                 "sub/c.txt",
                 "sub/db.sqlite3"
             ],
-            "archive root is the data directory itself (no top-level dir)"
+            "archive root is the data directory itself (no top-level dir); \
+             directories are entries too, and the empty one is kept"
         );
-        let _ = empty; // kept on disk so the walk visits (and warns about) it
     }
 
     #[test]
@@ -252,6 +270,55 @@ mod tests {
     }
 
     #[test]
+    fn directory_entries_preserve_mode_and_cover_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // A directory with non-default permissions: its entry must carry
+        // them, so the restore does not recreate it looser than the source.
+        let secret = d.join("secrets");
+        fs::create_dir(&secret).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).unwrap();
+        let secret_meta = fs::metadata(&secret).unwrap();
+        // An empty directory: without a directory entry it would be lost.
+        let empty = d.join("empty-dir");
+        fs::create_dir(&empty).unwrap();
+        fs::write(d.join("f.txt"), b"x").unwrap();
+
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut builder = tar::Builder::new(cursor);
+        write(&mut builder, d, "db.sqlite3").unwrap();
+        let cursor = builder.into_inner().unwrap();
+        let bytes = cursor.into_inner();
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let mut saw_secret = false;
+        let mut saw_empty = false;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().to_string();
+            if name == "secrets" {
+                saw_secret = true;
+                assert_eq!(
+                    entry.header().entry_type(),
+                    tar::EntryType::Directory,
+                    "directories must be archived as directory entries"
+                );
+                assert_eq!(entry.header().mode().unwrap(), 0o700);
+                assert_eq!(entry.header().uid().unwrap(), u64::from(secret_meta.uid()));
+                assert_eq!(entry.header().gid().unwrap(), u64::from(secret_meta.gid()));
+                assert_eq!(
+                    entry.header().mtime().unwrap(),
+                    mtime_of(&secret_meta, &secret).unwrap()
+                );
+            } else if name == "empty-dir" {
+                saw_empty = true;
+                assert_eq!(entry.header().entry_type(), tar::EntryType::Directory);
+            }
+        }
+        assert!(saw_secret, "the 0700 directory must be an entry");
+        assert!(saw_empty, "the empty directory must be an entry");
+    }
+
+    #[test]
     fn deep_directory_tree_does_not_overflow() {
         let dir = tempfile::tempdir().unwrap();
         // 1.2k one-character segments stay under PATH_MAX while being far
@@ -264,8 +331,10 @@ mod tests {
         fs::write(deep.join("leaf.txt"), b"x").unwrap();
 
         let names = entry_names(dir.path());
-        assert_eq!(names.len(), 1, "{names:?}");
-        assert!(names[0].ends_with("leaf.txt"), "{names:?}");
+        // One directory entry per level plus the leaf file: the iterative
+        // walk handles the depth without overflowing the call stack.
+        assert_eq!(names.len(), 1_201, "{names:?}");
+        assert!(names.last().unwrap().ends_with("leaf.txt"), "{names:?}");
     }
 
     #[test]
@@ -285,8 +354,9 @@ mod tests {
         let names = entry_names(d);
         assert_eq!(
             names,
-            vec!["a/m.txt", "b.txt", "z/m.txt"],
-            "depth-first lexicographic order: {names:?}"
+            vec!["a", "a/m.txt", "b.txt", "z", "z/m.txt"],
+            "depth-first lexicographic order, a directory before its \
+             children: {names:?}"
         );
     }
 
