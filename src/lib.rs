@@ -437,10 +437,12 @@ fn retention_nanos(period: &RetentionPeriod) -> Option<i128> {
 }
 
 /// The archive name is used verbatim as a file-name prefix: forbid the path
-/// separator and NUL, allow anything else (including non-ASCII), and cap the
-/// byte length so even the longest artifact this run creates fits a target's
-/// 255-byte NAME_MAX. 200 plus the longest suffix (`-<20-char stamp>.tgz.gpg`
-/// and the transient delivery `.part.<pid>`) stays under 255 with margin.
+/// separator, NUL and control characters (C0 and DEL — a `\n` would break
+/// the one-line-per-target stdout contract), allow anything else (including
+/// non-ASCII), and cap the byte length so even the longest artifact this run
+/// creates fits a target's 255-byte NAME_MAX. 200 plus the longest suffix
+/// (`-<20-char stamp>.tgz.gpg` and the transient delivery `.part.<pid>`)
+/// stays under 255 with margin.
 const MAX_NAME_BYTES: usize = 200;
 
 fn check_archive_name(name: &str) -> Result<()> {
@@ -449,6 +451,9 @@ fn check_archive_name(name: &str) -> Result<()> {
     }
     if name.contains('/') || name.contains('\0') {
         bail!("--name must not contain '/' or NUL: {name:?}");
+    }
+    if let Some(c) = name.chars().find(|c| *c < ' ' || *c == '\x7f') {
+        bail!("--name must not contain control characters (found {c:?}): {name:?}");
     }
     if name.len() > MAX_NAME_BYTES {
         bail!(
@@ -551,7 +556,7 @@ mod tests {
         assert!(check_archive_name("a/b").is_err());
         assert!(
             check_archive_name("a\\b").is_ok(),
-            "only '/' (and NUL) break file names"
+            "a backslash does not break file names"
         );
         assert!(check_archive_name("\0").is_err());
         assert!(check_archive_name("").is_err());
@@ -559,6 +564,20 @@ mod tests {
             check_archive_name("正常-名字 v1").is_ok(),
             "non-ASCII names are fine"
         );
+    }
+
+    #[test]
+    fn archive_name_with_control_characters_is_rejected() {
+        // A `\n` would break the one-line-per-target stdout contract; the
+        // other C0 controls and DEL break terminal rendering.
+        assert!(check_archive_name("na\nme").is_err());
+        assert!(check_archive_name("na\tme").is_err());
+        assert!(check_archive_name("na\rme").is_err());
+        assert!(check_archive_name("\x01").is_err());
+        assert!(check_archive_name("na\x7fme").is_err());
+        // A leading `-` is left alone: it is a valid file-name prefix, and
+        // the README's restore command can quote the path (`./<archive>`).
+        assert!(check_archive_name("-leading").is_ok());
     }
 
     #[test]

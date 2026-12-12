@@ -70,7 +70,7 @@ its environment variable; the command line wins.
 | `--s3-bucket` | `VWB_S3_BUCKET` | S3 bucket name, **required** with `--target-type s3`; the bucket must already exist |
 | `--s3-prefix` | `VWB_S3_PREFIX` | object key prefix, **required** with `--target-type s3`; `/` (or the empty string) means bucket root, `weekly`/`weekly/` are the same |
 | `--s3-addressing` | `VWB_S3_ADDRESSING` | addressing style, **required** with `--target-type s3`: `virtual-hosted` (`https://<bucket>.<endpoint>/<key>`) for AWS-style endpoints, `path-style` (`https://<endpoint>/<bucket>/<key>`) for IP/self-hosted/R2 endpoints |
-| `--name` | `VWB_NAME` | archive name prefix (final file is `<name>-<YYYY-MM-DDTHH:MM:SSZ>.tgz`); at most 200 bytes, must not contain `/` (any other character, including non-ASCII, is fine) |
+| `--name` | `VWB_NAME` | archive name prefix (final file is `<name>-<YYYY-MM-DDTHH:MM:SSZ>.tgz`); at most 200 bytes, must not contain `/`, NUL or control characters (any other character, including non-ASCII, is fine) |
 | `--database-type` | `VWB_DATABASE_TYPE` | database type; only `sqlite` is supported |
 | `--encryption-type` | `VWB_ENCRYPTION_TYPE` | encryption type: `none` (plaintext) or `openpgp`; the choice is explicit so a run can never silently come out unencrypted |
 | `--retention-period` | `VWB_RETENTION_PERIOD` | how long to keep previous archives, **required** and always supplied; exactly `unlimited` (keep everything) or a positive integer followed by `d` (days) or `h` (hours), e.g. `14d`, `72h`; see **Retention** |
