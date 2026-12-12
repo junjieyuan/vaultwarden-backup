@@ -13,6 +13,11 @@
 //! cache directory (kernel-released on holder death, so a killed update
 //! cannot wedge the next; a rival using the same cache fails fast).
 //!
+//! Transient network failures — a request that never connects, an HTTP
+//! 5xx, a body that drops mid-stream — are retried with a short linear
+//! backoff; definitive answers (4xx, parse errors, the size caps) fail at
+//! once.
+//!
 //! Working files live in an `update/` scratch subdirectory of the cache
 //! directory, removed wholesale at install start (a killed earlier run's
 //! leftovers) and after a success; the download lands at the tarball's
@@ -26,6 +31,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::io::IntoRawFd;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +55,44 @@ const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 /// A legitimate decompressed tarball is also a few MB; a stream that
 /// expands past this is corrupt or a decompression bomb.
 const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
+
+/// Attempts per HTTP request (initial plus retries): a flaky link or a
+/// rolling deploy should not fail a whole update run. Definitive answers
+/// (4xx, parse errors, the size caps) fail immediately and are never
+/// retried.
+const NETWORK_ATTEMPTS: usize = 3;
+
+/// The wait before retry number `attempt` (1-based): a linear 1 s, 2 s —
+/// `vwb update` is user-initiated and re-runnable, so the waits stay
+/// short.
+fn retry_wait(attempt: usize) -> Duration {
+    Duration::from_secs(attempt as u64 - 1)
+}
+
+/// True when a request-level failure is worth another attempt: the
+/// connection never came up, or it timed out. An HTTP error *status* is
+/// classified by the caller (5xx transient, 4xx definitive).
+fn is_transient_request(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout()
+}
+
+/// True when a failure chain carries a transient I/O error — a connection
+/// dropped or timed out mid-body. Disk errors and the size cap carry
+/// other kinds and stay definitive.
+fn is_transient_body(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
+}
 
 /// Everything the update flow needs; every field is injectable so the
 /// whole flow is testable against a local HTTP server and a fake exe.
@@ -272,24 +316,52 @@ fn triple_for(arch: &str, env: &str) -> Option<&'static str> {
 }
 
 /// Fetch and parse the latest release as GitHub defines it: the newest
-/// non-draft, non-prerelease release. `run_with` additionally refuses a tag
-/// that parses as a semver prerelease, in case the flag is missing.
+/// non-draft, non-prerelease release. Transient failures (a request that
+/// never connects, an HTTP 5xx) are retried up to `NETWORK_ATTEMPTS`
+/// times; `run_with` additionally refuses a tag that parses as a semver
+/// prerelease, in case the flag is missing.
 fn fetch_latest_release(client: &Client, cfg: &Config) -> Result<Release> {
     let url = format!("{}/repos/{}/releases/latest", cfg.api_base, cfg.repo);
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .with_context(|| format!("fetch {url}"))?;
-    let status = resp.status();
-    match status.as_u16() {
-        200 => Ok(resp
-            .json()
-            .with_context(|| format!("parse the release JSON from {url}"))?),
-        404 => bail!("no releases are published for {}", cfg.repo),
-        403 | 429 => bail!("the GitHub API rate limit is exhausted; try again later"),
-        other => bail!("the GitHub API answered HTTP {other} for {url}"),
+    let mut last = String::from("the request did not complete");
+    for attempt in 1..=NETWORK_ATTEMPTS {
+        if attempt > 1 {
+            let wait = retry_wait(attempt);
+            eprintln!(
+                "retrying the release lookup in {}s ({attempt}/{NETWORK_ATTEMPTS}): {last}",
+                wait.as_secs()
+            );
+            thread::sleep(wait);
+        }
+        let resp = match client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+        {
+            Ok(resp) => resp,
+            Err(err) if is_transient_request(&err) => {
+                last = format!("{err}");
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("fetch {url}"));
+            }
+        };
+        let status = resp.status();
+        match status.as_u16() {
+            200 => {
+                return resp
+                    .json()
+                    .with_context(|| format!("parse the release JSON from {url}"));
+            }
+            404 => bail!("no releases are published for {}", cfg.repo),
+            403 | 429 => bail!("the GitHub API rate limit is exhausted; try again later"),
+            code if (500..=599).contains(&code) => {
+                last = format!("the GitHub API answered HTTP {code} for {url}");
+            }
+            other => bail!("the GitHub API answered HTTP {other} for {url}"),
+        }
     }
+    bail!("fetch {url} failed after {NETWORK_ATTEMPTS} attempts: {last}")
 }
 
 /// Find one release asset by exact name; the error lists what the release
@@ -308,16 +380,53 @@ fn find_asset(assets: &[Asset], name: &str) -> Result<Asset> {
 }
 
 /// Stream a download into `dest`, refusing to write more than
-/// `MAX_DOWNLOAD` bytes.
+/// `MAX_DOWNLOAD` bytes. Transient failures — a request that never
+/// connects, an HTTP 5xx, a body that drops mid-stream — are retried up
+/// to `NETWORK_ATTEMPTS` times with a linear backoff; each attempt
+/// recreates the file from scratch, so a partial download is never
+/// installed. Definitive failures (4xx, disk errors, the size cap) fail
+/// at once.
 fn download_capped(client: &Client, url: &str, dest: &Path) -> Result<()> {
-    let mut resp = client
-        .get(url)
-        .send()
-        .with_context(|| format!("download {url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("download {url} answered HTTP {status}");
+    let mut last = String::from("the request did not complete");
+    for attempt in 1..=NETWORK_ATTEMPTS {
+        if attempt > 1 {
+            let wait = retry_wait(attempt);
+            eprintln!(
+                "retrying the download in {}s ({attempt}/{NETWORK_ATTEMPTS}): {last}",
+                wait.as_secs()
+            );
+            thread::sleep(wait);
+        }
+        let resp = match client.get(url).send() {
+            Ok(resp) => resp,
+            Err(err) if is_transient_request(&err) => {
+                last = format!("{err}");
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("download {url}"));
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            if (500..=599).contains(&code) {
+                last = format!("download {url} answered HTTP {status}");
+                continue;
+            }
+            bail!("download {url} answered HTTP {status}");
+        }
+        match stream_body(resp, url, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_body(&err) => last = format!("{err:#}"),
+            Err(err) => return Err(err),
+        }
     }
+    bail!("download {url} failed after {NETWORK_ATTEMPTS} attempts: {last}")
+}
+
+/// One completed response: stream the body into `dest` under the cap.
+fn stream_body(mut resp: reqwest::blocking::Response, url: &str, dest: &Path) -> Result<()> {
     let mut f = fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
     let mut written = 0u64;
     let mut buf = [0u8; 64 * 1024];

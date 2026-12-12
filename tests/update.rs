@@ -23,25 +23,24 @@ const TARBALL: &str = "vwb-x86_64-unknown-linux-gnu.tar.gz";
 const NEW_BIN: &[u8] = b"#!/bin/sh\necho new\n";
 const OLD_BIN: &[u8] = b"old-binary";
 
-/// A minimal HTTP/1.1 server for the fake GitHub: one thread per
-/// connection, answered from a route table of request path -> (status,
-/// body); unknown paths get 404. The counter counts requests, so a test
-/// can assert how far the flow got.
-fn start_server<F>(build: F) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>)
-where
-    F: FnOnce(&str) -> BTreeMap<String, (u16, Vec<u8>)>,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let routes = Arc::new(build(&base));
+/// The shared accept loop behind the fake servers: one thread per
+/// connection, every request counted and answered by
+/// `handler(path, request_number)` — the number is 1-based and counted
+/// across all connections. The counter is returned so a test can assert
+/// how far the flow got.
+fn serve(
+    listener: TcpListener,
+    handler: impl Fn(&str, usize) -> (u16, Vec<u8>) + Send + Sync + 'static,
+) -> (Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
     let count = Arc::new(AtomicUsize::new(0));
     let count_for_handle = count.clone();
+    let handler = Arc::new(handler);
     let handle = std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             // One thread per connection so a slow client can never wedge
             // the accept loop.
-            let routes = routes.clone();
+            let handler = handler.clone();
             let count = count_for_handle.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -64,8 +63,8 @@ where
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or_default()
                         .to_string();
-                    count.fetch_add(1, Ordering::SeqCst);
-                    let (status, body) = routes.get(&path).cloned().unwrap_or((404, Vec::new()));
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (status, body) = handler(&path, n);
                     let text = if status == 200 { "OK" } else { "Not Found" };
                     let mut msg = format!(
                         "HTTP/1.1 {status} {text}\r\nContent-Length: {}\r\n\r\n",
@@ -79,6 +78,22 @@ where
                 }
             });
         }
+    });
+    (count, handle)
+}
+
+/// A minimal HTTP/1.1 server for the fake GitHub: answered from a route
+/// table of request path -> (status, body); unknown paths get 404. The
+/// counter counts requests, so a test can assert how far the flow got.
+fn start_server<F>(build: F) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(&str) -> BTreeMap<String, (u16, Vec<u8>)>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let routes = Arc::new(build(&base));
+    let (count, handle) = serve(listener, move |path, _n| {
+        routes.get(path).cloned().unwrap_or((404, Vec::new()))
     });
     (base, count, handle)
 }
@@ -433,6 +448,73 @@ fn the_api_rate_limit_is_reported() {
         assert_eq!(fs::read(&exe).unwrap(), OLD_BIN);
         assert!(!cfg.cache_dir.exists());
     }
+}
+
+#[test]
+fn a_transient_api_failure_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("vwb"), OLD_BIN).unwrap();
+    let tgz = make_tgz("vwb", NEW_BIN);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let routes = release_routes(&base, "v9.9.9", &tgz, Some(digest_of(&tgz)));
+    // A rolling deploy: the first two API requests answer 500, the third
+    // the release JSON — the updater must retry and complete the update.
+    let (count, _h) = serve(listener, move |path, n| {
+        if path.ends_with("/releases/latest") && n <= 2 {
+            (500, Vec::new())
+        } else {
+            routes.get(path).cloned().unwrap_or((404, Vec::new()))
+        }
+    });
+    let cfg = config(dir.path(), &base);
+
+    let report = vwb::update::run_with(false, &cfg).unwrap();
+    assert!(report.updated);
+    // Two failed API attempts, the successful one, then the download.
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    assert_eq!(fs::read(&cfg.exe).unwrap(), NEW_BIN);
+}
+
+#[test]
+fn a_transient_download_failure_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("vwb"), OLD_BIN).unwrap();
+    let tgz = make_tgz("vwb", NEW_BIN);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let routes = release_routes(&base, "v9.9.9", &tgz, Some(digest_of(&tgz)));
+    // The first download attempt answers 500; the retry gets the tarball.
+    let (count, _h) = serve(listener, move |path, n| {
+        if path == "/dl/pkg" && n == 2 {
+            (500, Vec::new())
+        } else {
+            routes.get(path).cloned().unwrap_or((404, Vec::new()))
+        }
+    });
+    let cfg = config(dir.path(), &base);
+
+    let report = vwb::update::run_with(false, &cfg).unwrap();
+    assert!(report.updated);
+    // API (1), failed download (2), retried download (3).
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read(&cfg.exe).unwrap(), NEW_BIN);
+}
+
+#[test]
+fn a_definitive_api_failure_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("vwb"), OLD_BIN).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    // A 404 is a definitive answer: exactly one request, no backoff.
+    let (count, _h) = serve(listener, |_path, _n| (404, Vec::new()));
+    let cfg = config(dir.path(), &base);
+
+    let err = vwb::update::run_with(false, &cfg).unwrap_err().to_string();
+    assert!(err.contains("no releases"), "{err}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(&cfg.exe).unwrap(), OLD_BIN);
 }
 
 #[test]
