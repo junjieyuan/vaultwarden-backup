@@ -52,7 +52,7 @@ pub fn create(
     part_file
         .set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| format!("set permissions on {}", part.display()))?;
-    let encoder = GzEncoder::new(part_file, Compression::new(6));
+    let encoder = GzEncoder::new(part_file, Compression::default());
     let mut builder = Builder::new(encoder);
 
     // The `db.sqlite3` entry is the snapshot, so the archive is consistent
