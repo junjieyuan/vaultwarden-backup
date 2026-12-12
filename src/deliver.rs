@@ -1,22 +1,24 @@
 //! Delivery of the finished artifact to local targets: copy to every local
-//! target atomically (`.part` -> fsync -> rename), refusing to overwrite an
-//! archive that already exists. S3-compatible delivery lives in `s3.rs`.
+//! target atomically (`.part` -> fsync -> no-overwrite rename), refusing to
+//! overwrite an archive that already exists. S3-compatible delivery lives in
+//! `s3.rs`.
 
 use std::fs;
 use std::mem::DropGuard;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use time::OffsetDateTime;
 
 use crate::{RetentionPeriod, archive_stamp, should_delete};
 
 /// Copy the finished artifact to every local target, atomically per target
-/// (`.part` -> rename), returning one outcome per target: `Ok(dest)` for a
-/// delivered copy, `Err(reason)` for a failed one. The per-target
-/// existence check is the race guard against a concurrent run; `run`
-/// aggregates the outcomes.
+/// (`.part` -> no-overwrite rename), returning one outcome per target:
+/// `Ok(dest)` for a delivered copy, `Err(reason)` for a failed one. The
+/// per-target existence check is the fast race guard; the rename itself
+/// refuses to overwrite (on Linux, atomically), so two same-second runs
+/// cannot silently clobber each other; `run` aggregates the outcomes.
 pub(crate) fn deliver(
     final_path: &Path,
     file_name: &str,
@@ -70,8 +72,23 @@ fn deliver_one(final_path: &Path, part: &Path, dest: &Path) -> Result<()> {
     fs::File::open(&*part)
         .and_then(|f| f.sync_all())
         .with_context(|| format!("fsync {}", part.display()))?;
-    fs::rename(&*part, dest)
-        .with_context(|| format!("rename {} -> {}", part.display(), dest.display()))?;
+    match rename_noreplace(&part, dest) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+            // The existence pre-check passed, then a concurrent run placed
+            // the file: fail this target instead of overwriting. The
+            // DropGuard above removes our half of the race.
+            bail!(
+                "{} already exists; refusing to overwrite (a concurrent \
+                 run delivered it first)",
+                dest.display()
+            );
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("rename {} -> {}", part.display(), dest.display()));
+        }
+    }
     // Persist the directory entry created by the rename. Some file
     // systems (FUSE mounts, some network/NAS file systems, tmpfs)
     // return EINVAL or ENOTSUP for a directory fsync; the archive
@@ -87,6 +104,44 @@ fn deliver_one(final_path: &Path, part: &Path, dest: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Place `part` at `dest` without overwriting an existing `dest`. On Linux
+/// this is `renameat2(RENAME_NOREPLACE)`: the rename fails with `EEXIST`
+/// when `dest` appeared between the existence pre-check and here, closing
+/// the same-second race a plain `fs::rename` (which overwrites) leaves
+/// open. Other Unixes keep the plain rename; the release matrix is Linux.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(part: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_part = CString::new(part.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("path contains a NUL byte"))?;
+    let c_dest = CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("path contains a NUL byte"))?;
+    // SAFETY: both CStrings are NUL-terminated and outlive the call;
+    // `AT_FDCWD` resolves both paths against the process's working
+    // directory, which is what `Path` means here.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_part.as_ptr(),
+            libc::AT_FDCWD,
+            c_dest.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(part: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::rename(part, dest)
 }
 
 /// Best-effort retention cleanup for one local target: delete this run's own
@@ -228,5 +283,35 @@ mod tests {
             .mode()
             & 0o7777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_noreplace_moves_when_the_target_is_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("part");
+        let dest = tmp.path().join("dest");
+        fs::write(&part, b"new").unwrap();
+
+        rename_noreplace(&part, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!part.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_noreplace_refuses_an_existing_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("part");
+        let dest = tmp.path().join("dest");
+        fs::write(&part, b"new").unwrap();
+        fs::write(&dest, b"existing").unwrap();
+
+        let err = rename_noreplace(&part, &dest).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+        // The existing file is untouched, and the part survives for the
+        // caller's DropGuard to clean up.
+        assert_eq!(fs::read(&dest).unwrap(), b"existing");
+        assert!(part.exists());
     }
 }

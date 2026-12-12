@@ -29,7 +29,10 @@ The archive is safe to upload and safe to restore:
   encrypted — the plaintext archive itself) live in a scratch directory and
   are copied to the targets only once finished; delivery writes a unique
   `<final>.part.<pid>` + fsync + rename, so a failed run never leaves a
-  partial archive in any target. Delivered archives are mode `0600`
+  partial archive in any target, and the rename never overwrites (on
+  Linux, `renameat2(RENAME_NOREPLACE)`), so a same-second re-run fails
+  its target instead of clobbering an existing archive. Delivered
+  archives are mode `0600`
   (owner read/write only) regardless of the process umask — the plaintext
   archive can contain secrets.
 - The same physical directory named through two spellings (e.g. via a
@@ -198,10 +201,14 @@ treated the same; nothing is AWS-specific.
   managed S3-compatible stores) or `path-style`
   (`https://<endpoint>/<bucket>/<key>`, for IP/self-hosted and R2 endpoints,
   which cannot resolve `<bucket>.host`).
-- **No overwrites, ever:** an S3 object with this run's file name already
-  present (a same-second re-run) fails the S3 target instead of being
-  overwritten — the preflight checks it, and the upload re-checks right
-  before it starts.
+- **No overwrites on S3, with one honest caveat:** an S3 object with this
+  run's file name already present (a same-second re-run) fails the S3
+  target instead of being overwritten — the preflight checks it, and the
+  upload re-checks right before it starts. Two truly simultaneous runs
+  delivering the same name could still race between that re-check and the
+  multipart complete (last write wins; the store API exposes atomic
+  create only for single-request uploads). Local delivery has no such
+  window — see the safety notes above.
 - **The S3 target is independent:** an S3 failure (malformed endpoint, bad
   credentials, unreachable endpoint, missing bucket, present object) fails
   only the S3 target — local targets still receive the archive, and the run
@@ -211,7 +218,11 @@ treated the same; nothing is AWS-specific.
 - The upload is a streaming multipart upload; the object only appears
   atomically when complete, and memory stays flat even for very large
   archives. With `--encryption-type openpgp` only the encrypted file is
-  uploaded; the plaintext archive never leaves the scratch directory.
+  uploaded; the plaintext archive never leaves the scratch directory. An
+  upload interrupted mid-flight (a killed run) can leave an incomplete
+  multipart upload in the bucket — invisible in listings, but billed:
+  configure an `AbortIncompleteMultipartUpload` lifecycle rule (e.g.
+  after 1 day) on the backup bucket to have the store reclaim them.
 - At most one S3 target per run; combine with local targets via
   `--target-type local,s3`. Success prints one line per target — the local
   path first, then `s3://<bucket>/<key>`.
