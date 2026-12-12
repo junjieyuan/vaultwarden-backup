@@ -15,12 +15,14 @@ The archive is safe to upload and safe to restore:
   archive.
 - Every other file (`attachments/`, `sends/`, `config.json`, `rsa_key*`,
   `icon_cache/`, …) is copied byte-exact, permissions, ownership and mtime
-  included.
-  Symlinks, special files, and empty directories are skipped with a warning
-  on stderr. If a file is rewritten while being copied (vaultwarden
-  refreshes `icon_cache/` or `config.json` while running), the run **fails
-  loudly** instead of shipping a mis-sized tar entry that would corrupt the
-  rest of the archive — re-run to pick up a clean copy.
+  included. Every directory is archived as a directory entry too, so the
+  restore reproduces directory modes, ownership and mtime, and empty
+  directories survive.
+  Symlinks and special files are skipped with a warning on stderr. If a
+  file is rewritten while being copied (vaultwarden refreshes
+  `icon_cache/` or `config.json` while running), the run **fails loudly**
+  instead of shipping a mis-sized tar entry that would corrupt the rest of
+  the archive — re-run to pick up a clean copy.
 - The data directory's contents sit directly at the archive root (no
   top-level directory), so restoring is `tar -x -C <data dir>`.
 - All intermediate artifacts (database snapshot, the `.tgz`, and — when
