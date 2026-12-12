@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::mem::DropGuard;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -45,9 +46,10 @@ pub(crate) fn deliver(
     outcomes
 }
 
-/// One delivery: `fs::copy` over a unique `.part.<pid>` name, fsync, then
-/// atomic rename (with a best-effort directory fsync), so the destination
-/// never shows a partial file and a stale `.part` from a crashed run is
+/// One delivery: `fs::copy` over a unique `.part.<pid>` name, tighten to
+/// 0600, fsync, then atomic rename (with a best-effort directory fsync), so
+/// the destination never shows a partial file, the delivered archive is
+/// never group/world readable, and a stale `.part` from a crashed run is
 /// overwritten, not mixed.
 fn deliver_one(final_path: &Path, part: &Path, dest: &Path) -> Result<()> {
     // The guard removes the half-written part on every exit path (including
@@ -57,6 +59,11 @@ fn deliver_one(final_path: &Path, part: &Path, dest: &Path) -> Result<()> {
     });
 
     fs::copy(final_path, &*part).with_context(|| format!("copy artifact to {}", part.display()))?;
+    // The artifact can hold plaintext secrets (`--encryption-type none`):
+    // make the delivered copy owner-only here as well, whatever the
+    // scratch artifact's mode or the target's umask says.
+    fs::set_permissions(&*part, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set permissions on {}", part.display()))?;
     // Make sure the copy is on disk before it becomes visible under the
     // final name; otherwise a crash right after the rename could leave
     // an empty or partial file under the target's name.
@@ -198,5 +205,28 @@ mod tests {
             err.contains("already exists"),
             "the collision must be named per target: {err}"
         );
+    }
+
+    #[test]
+    fn delivered_copy_is_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let target = root.join("a");
+        fs::create_dir_all(&target).unwrap();
+
+        // A deliberately world-readable artifact: delivery must tighten the
+        // copy to 0600 whatever the source mode (or umask) says.
+        let artifact = root.join("art.tgz");
+        fs::write(&artifact, b"payload").unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let outcomes = deliver(&artifact, "art.tgz", std::slice::from_ref(&target));
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        let mode = fs::metadata(target.join("art.tgz"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
     }
 }

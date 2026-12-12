@@ -8,6 +8,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::{bin, fingerprint_of, list_dir, list_fprs, make_sample_source, unpack};
@@ -310,6 +311,10 @@ fn gpg_recipient_produces_gpg_and_no_plaintext() {
         "expected .tgz.gpg, got {}",
         path.display()
     );
+    // gpg's own output is world-readable (0644 under umask 022); the
+    // delivered ciphertext must be tightened to owner-only.
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
     // The plaintext archive must not linger, and no .part leftovers.
     let leftovers: Vec<String> = list_dir(&target)
         .into_iter()

@@ -176,6 +176,33 @@ fn multiple_local_targets_all_delivered() {
 }
 
 #[test]
+fn delivered_archive_is_owner_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = make_sample_source(root);
+    let target = root.join("backups");
+
+    let delivered = vwb::run(
+        src,
+        vec![Target::Local {
+            dir: target.clone(),
+        }],
+        "perm".into(),
+        DatabaseType::Sqlite,
+        EncryptionType::None,
+        Vec::new(),
+        RetentionPeriod::Unlimited,
+    )
+    .unwrap();
+
+    // The plaintext archive can hold secrets: it must be delivered 0600,
+    // whatever the process umask is.
+    let out = local_delivered(&delivered[0]);
+    let mode = fs::metadata(out).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
 fn no_targets_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let src = make_sample_source(tmp.path());
