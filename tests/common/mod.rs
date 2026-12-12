@@ -18,8 +18,10 @@ use tar::Archive;
 pub const DB: &str = "db.sqlite3";
 
 /// Build a realistic vaultwarden data directory under `root`: a WAL-mode
-/// database plus the usual files and directories, with `db.sqlite3-wal`
-/// actually present on disk.
+/// database plus the usual files and directories. Closing the connection
+/// checkpoints the WAL away and removes `-wal`/`-shm`, so no WAL file
+/// survives the fixture; the live-WAL path is covered by
+/// `live_wal_source_still_backs_up` in `core.rs`.
 pub fn make_sample_source(root: &Path) -> PathBuf {
     let src = root.join("data");
     fs::create_dir_all(src.join("attachments/u1")).unwrap();
@@ -33,7 +35,8 @@ pub fn make_sample_source(root: &Path) -> PathBuf {
          INSERT INTO notes(body) VALUES ('one');",
     )
     .unwrap();
-    // Make sure the WAL exists on disk (uncommitted to a checkpoint yet).
+    // Committed while the connection is open: the write lands in the WAL,
+    // which the online backup would have to fold into its snapshot.
     conn.execute_batch("CREATE INDEX idx_notes_body ON notes(body);")
         .unwrap();
     drop(conn);
