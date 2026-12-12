@@ -6,6 +6,9 @@ delivered to every local target you name, and optionally to one S3-compatible
 object-store target (AWS S3, Cloudflare R2, Wasabi, Backblaze B2, MinIO,
 RustFS, …).
 
+Linux-only: the tool uses `std::os::unix` throughout and the release matrix
+is Linux targets; the source is a vaultwarden `DATA_FOLDER` on the same host.
+
 The archive is safe to upload and safe to restore:
 
 - The `db.sqlite3` entry is a **standalone snapshot** taken with the SQLite
