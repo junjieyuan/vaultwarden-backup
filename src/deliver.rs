@@ -107,10 +107,14 @@ fn deliver_one(final_path: &Path, part: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Place `part` at `dest` without overwriting an existing `dest`. On Linux
-/// this is `renameat2(RENAME_NOREPLACE)`: the rename fails with `EEXIST`
-/// when `dest` appeared between the existence pre-check and here, closing
-/// the same-second race a plain `fs::rename` (which overwrites) leaves
-/// open. Other Unixes keep the plain rename; the release matrix is Linux.
+/// this is the `renameat2(RENAME_NOREPLACE)` syscall: the rename fails
+/// with `EEXIST` when `dest` appeared between the existence pre-check and
+/// here, closing the same-second race a plain `fs::rename` (which
+/// overwrites) leaves open. Invoked as a raw syscall, not through
+/// `libc::renameat2`: musl provides no such C wrapper, so the libc crate
+/// declaration would compile but fail to link on the musl release
+/// targets. Other Unixes keep the plain rename; the release matrix is
+/// Linux.
 #[cfg(target_os = "linux")]
 fn rename_noreplace(part: &Path, dest: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -122,9 +126,11 @@ fn rename_noreplace(part: &Path, dest: &Path) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("path contains a NUL byte"))?;
     // SAFETY: both CStrings are NUL-terminated and outlive the call;
     // `AT_FDCWD` resolves both paths against the process's working
-    // directory, which is what `Path` means here.
+    // directory, which is what `Path` means here. `SYS_renameat2` is
+    // defined by the libc crate for every Linux architecture.
     let rc = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             c_part.as_ptr(),
             libc::AT_FDCWD,
