@@ -264,6 +264,35 @@ fn archive_carries_directory_entries_with_source_metadata() {
 }
 
 #[test]
+fn run_sweeps_orphaned_parts_of_dead_owners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = make_sample_source(root);
+    let target = root.join("backups");
+    fs::create_dir_all(&target).unwrap();
+    // Debris of a run killed mid-delivery: a part file whose owner pid
+    // cannot exist. A successful run must sweep it from the target, even
+    // under `unlimited` retention.
+    let orphan = target.join("stale-vault.tgz.part.4294967295");
+    fs::write(&orphan, b"half-written").unwrap();
+
+    vwb::run(
+        src,
+        vec![Target::Local {
+            dir: target.clone(),
+        }],
+        "sweep".into(),
+        DatabaseType::Sqlite,
+        EncryptionType::None,
+        Vec::new(),
+        RetentionPeriod::Unlimited,
+    )
+    .unwrap();
+
+    assert!(!orphan.exists(), "the orphaned part must be swept");
+}
+
+#[test]
 fn no_targets_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let src = make_sample_source(tmp.path());

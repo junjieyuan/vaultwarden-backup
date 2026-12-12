@@ -146,7 +146,9 @@ fn rename_noreplace(part: &Path, dest: &Path) -> std::io::Result<()> {
 
 /// Best-effort retention cleanup for one local target: delete this run's own
 /// archives (`<name>-<UTC stamp>.tgz[.gpg]`) whose stamp is older than
-/// `period`. A failure here must never break a successful backup, so this
+/// `period`, and sweep `.part.<pid>` files whose owner process is gone
+/// (debris of a run killed mid-delivery, which `DropGuard` cannot clean
+/// up). A failure here must never break a successful backup, so this
 /// returns `()` and reports problems on stderr, then keeps going — a single
 /// unreadable entry cannot stop the cleanup of the rest.
 pub(crate) fn cleanup_retention(
@@ -183,6 +185,26 @@ pub(crate) fn cleanup_retention(
         if !file_type.is_file() {
             continue;
         }
+        // A `.part.<pid>` file whose owner process is gone is debris of a
+        // run killed between copy and rename — the DropGuard cannot run
+        // under SIGKILL. Sweep it regardless of the retention period; a
+        // part with a live pid (even a reused one) is always kept.
+        if let Some(pid) = orphan_part_pid(&file_name) {
+            if process_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            if let Err(err) = fs::remove_file(&path) {
+                eprintln!(
+                    "retention: warning: cannot remove orphaned part {} ({err}); \
+                     keeping it",
+                    path.display()
+                );
+                continue;
+            }
+            eprintln!("retention: removed orphaned part {}", path.display());
+            continue;
+        }
         let Some(stamp) = archive_stamp(&file_name, name) else {
             continue;
         };
@@ -199,6 +221,33 @@ pub(crate) fn cleanup_retention(
         }
         eprintln!("retention: removed {}", path.display());
     }
+}
+
+/// The pid encoded in a `<name>.part.<pid>` file name, when it has exactly
+/// that shape: a non-empty prefix, `.part.`, and nothing but ASCII digits
+/// after. Anything else is not a delivery part and is left alone.
+fn orphan_part_pid(file_name: &str) -> Option<u32> {
+    let (head, pid) = file_name.rsplit_once(".part.")?;
+    if head.is_empty() || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// True when `pid` names a live process: `kill(pid, 0)` succeeds for a live
+/// process and fails with EPERM for a live one we may not signal; only
+/// ESRCH (no such process) means the delivering run is really gone. A pid
+/// outside the `pid_t` range cannot name a process either. Never sweep
+/// what cannot be proven orphaned — a reused pid counts as alive.
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 delivers nothing; the call only probes for a
+    // process. The pid is a plain integer — no pointer or memory is
+    // involved.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(test)]
@@ -313,5 +362,47 @@ mod tests {
         // caller's DropGuard to clean up.
         assert_eq!(fs::read(&dest).unwrap(), b"existing");
         assert!(part.exists());
+    }
+
+    #[test]
+    fn orphan_part_pid_recognizes_only_the_part_shape() {
+        assert_eq!(orphan_part_pid("vault-2026.tgz.part.123"), Some(123));
+        assert_eq!(
+            orphan_part_pid("vault-2026.tgz.gpg.part.999999"),
+            Some(999999)
+        );
+        // No prefix, no pid, non-digits, extra separators, plain archives:
+        // none of these are delivery parts.
+        assert_eq!(orphan_part_pid(".part.1"), None);
+        assert_eq!(orphan_part_pid("x.part."), None);
+        assert_eq!(orphan_part_pid("x.part.12x"), None);
+        assert_eq!(orphan_part_pid("x.part.1.2"), None);
+        assert_eq!(orphan_part_pid("vault-2026.tgz"), None);
+    }
+
+    #[test]
+    fn cleanup_sweeps_only_parts_of_dead_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // A part whose owner pid is beyond the pid_t range: no process can
+        // carry it, so it is debris of a killed run — swept even under
+        // `unlimited` retention (the sweep is independent of the period).
+        let orphan = dir.join("vault-x.tgz.part.4294967295");
+        fs::write(&orphan, b"half-written").unwrap();
+        // A part owned by *this* (live) process must survive: it may be a
+        // concurrent run's in-flight copy.
+        let live = dir.join(format!("vault-x.tgz.part.{}", std::process::id()));
+        fs::write(&live, b"in-flight").unwrap();
+
+        cleanup_retention(
+            dir,
+            "vault",
+            "2026-12-13T00:00:00Z",
+            OffsetDateTime::from_unix_timestamp(0).unwrap(),
+            &RetentionPeriod::Unlimited,
+        );
+
+        assert!(!orphan.exists(), "a dead owner's part must be swept");
+        assert!(live.exists(), "a live owner's part must be kept");
     }
 }
