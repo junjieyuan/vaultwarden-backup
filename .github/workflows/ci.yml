@@ -71,3 +71,26 @@ jobs:
         run: cargo test --all-targets --locked
       - name: Build release
         run: cargo build --release --locked
+
+  musl-build-check:
+    # The release matrix builds musl targets, but only on tag pushes — a
+    # musl-only link error (musl lacks some glibc C wrappers, e.g.
+    # renameat2, while the libc crate declares them for all Linux) would
+    # first surface in a failed release. Mirror one musl link here so
+    # pull requests catch it before tagging.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Separate cache: musl artifacts differ from the host target's.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+      # The bundled C dependencies (SQLite via libsqlite3-sys) need a musl
+      # C compiler; musl-tools provides the musl-gcc wrapper cc-rs looks
+      # for. The release's upload action installs the same package.
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build for musl (link check)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --target x86_64-unknown-linux-musl --locked
