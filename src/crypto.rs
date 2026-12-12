@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -74,6 +75,11 @@ pub fn encrypt(plain: &Path, recipients: &[String]) -> Result<PathBuf> {
         bail!("gpg --encrypt exited with {status}");
     }
 
+    // gpg creates its output world-readable (observed: 0644 under umask
+    // 022); tighten it before the rename so the ciphertext is owner-only
+    // like the plaintext archive it replaces.
+    fs::set_permissions(&part, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set permissions on {}", part.display()))?;
     fs::rename(&part, &final_path)
         .with_context(|| format!("rename {} -> {}", part.display(), final_path.display()))?;
     // Plaintext never lingers next to the ciphertext.

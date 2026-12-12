@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::mem::DropGuard;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -45,6 +45,13 @@ pub fn create(
 
     let part_file =
         fs::File::create(&*part).with_context(|| format!("create {}", part.display()))?;
+    // With `--encryption-type none` the archive holds plaintext secrets
+    // (`rsa_key.pem`, `config.json` credentials, the database): create it
+    // owner-only instead of leaving it to the process umask — `fs::copy`
+    // carries the mode over, so the delivered copy stays 0600 too.
+    part_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set permissions on {}", part.display()))?;
     let encoder = GzEncoder::new(part_file, Compression::new(6));
     let mut builder = Builder::new(encoder);
 
@@ -128,5 +135,22 @@ mod tests {
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"snapshot payload");
+    }
+
+    #[test]
+    fn artifact_is_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        let snap = work.join("snap.db");
+        fs::write(&snap, b"snapshot payload").unwrap();
+        let src = work.join("src");
+        fs::create_dir(&src).unwrap();
+
+        let final_path = create(work, "vault.tgz", &snap, &src).unwrap();
+        // The archive can hold plaintext secrets: it must be 0600 whatever
+        // the process umask is (`File::create` alone would leave it at
+        // 0666 & ~umask, i.e. 0644 under the usual umask 022).
+        let mode = fs::metadata(&final_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
     }
 }

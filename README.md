@@ -27,7 +27,9 @@ The archive is safe to upload and safe to restore:
   encrypted — the plaintext archive itself) live in a scratch directory and
   are copied to the targets only once finished; delivery writes a unique
   `<final>.part.<pid>` + fsync + rename, so a failed run never leaves a
-  partial archive in any target.
+  partial archive in any target. Delivered archives are mode `0600`
+  (owner read/write only) regardless of the process umask — the plaintext
+  archive can contain secrets.
 - The same physical directory named through two spellings (e.g. via a
   symlink) is delivered exactly once.
 
