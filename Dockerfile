@@ -1,6 +1,14 @@
+# SOURCE_DATE_EPOCH pins the image `created`/history timestamps (a BuildKit
+# special build arg); docker.yml passes the tagged commit's time.
+ARG SOURCE_DATE_EPOCH
+
 # Build needs a C compiler (rusqlite bundled SQLite); the default rust image has one.
-FROM docker.io/library/rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa9887f3439c62000e429963371b376bac8d38c31 AS build
+# The rust patch matches rust-toolchain.toml.
+FROM docker.io/library/rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
 WORKDIR /build
+# Same fixed path prefixes as the release workflow (README "Reproducible builds").
+ENV RUSTFLAGS="--remap-path-prefix=/build=/vwb --remap-path-prefix=/usr/local/cargo=/cargo"
+ENV CFLAGS="-ffile-prefix-map=/build=/vwb -ffile-prefix-map=/usr/local/cargo=/cargo"
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked

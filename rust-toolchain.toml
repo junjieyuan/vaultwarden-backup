@@ -1,6 +1,8 @@
-# `"1.100"` tracks the latest 1.100.x patch; bump it in lockstep with
-# Cargo.toml's `rust-version`. clippy/rustfmt are the pre-commit hook deps.
+# Exact patch pin: reproducible builds need the same rustc on every machine
+# (see README "Reproducible builds"). Bump deliberately when adopting a new
+# 1.100.x — and keep the Dockerfile's rust image on the same patch. clippy/
+# rustfmt are the pre-commit hook deps.
 [toolchain]
-channel = "1.100"
+channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
