@@ -71,6 +71,19 @@ jobs:
             target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
+      # Reproducible-build flags (see README "Reproducible builds"): remap the
+      # checkout and the cargo home to fixed prefixes so no machine-specific
+      # path is embedded (panic locations etc.), and -ffile-prefix-map does
+      # the same for the bundled C code — the cc crate (rusqlite's SQLite,
+      # aws-lc) reads CFLAGS. Exported via $GITHUB_ENV because cargo consumes
+      # the variables literally; $HOME is expanded here. Mirrored by the
+      # `reproducible` CI job, which builds twice and compares.
+      - name: Set reproducible-build flags
+        run: |
+          {
+            echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/vwb --remap-path-prefix=$HOME/.cargo=/cargo"
+            echo "CFLAGS=-ffile-prefix-map=$GITHUB_WORKSPACE=/vwb"
+          } >> "$GITHUB_ENV"
       # taiki-e installs the rust target and, for cross-targets, the matching
       # cross C toolchain; needed because rusqlite compiles bundled SQLite C
       # code. --locked keeps release builds on the committed Cargo.lock.
