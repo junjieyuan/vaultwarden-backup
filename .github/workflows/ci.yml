@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # RustFS (S3-compatible object store) backs the S3 end-to-end tests; the
     # pinned tag must exist on Docker Hub — adjust if the tag moves. The
     # access/secret keys here must match the Provision step and the test env.
@@ -78,16 +78,15 @@ jobs:
     # renameat2, while the libc crate declares them for all Linux) would
     # first surface in a failed release. Mirror one musl link here so
     # pull requests catch it before tagging.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
       # Separate cache: musl artifacts differ from the host target's.
       - uses: Swatinem/rust-cache@v2
         with:
           key: musl
-      # The bundled C dependencies (SQLite via libsqlite3-sys) need a musl
-      # C compiler; musl-tools provides the musl-gcc wrapper cc-rs looks
-      # for. The release's upload action installs the same package.
+      # musl-tools: cc-rs hard-fails without the musl-gcc wrapper for a
+      # native musl build.
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build for musl (link check)
@@ -96,14 +95,13 @@ jobs:
           cargo build --target x86_64-unknown-linux-musl --locked
 
   reproducible:
-    # Regression guard for reproducible releases: build the release binary
-    # twice from two different checkout paths with the release flags and
-    # require byte-identical output — a path or timestamp leak introduced by
-    # a dependency or build script fails here instead of reaching a release.
-    # Runs on PRs too, so the breaking change is caught before it lands.
-    # No cargo cache on purpose: a restored target could hand both builds the
-    # same stale artifacts and pass the comparison vacuously.
-    runs-on: ubuntu-latest
+    # Regression guard for reproducible releases (README "Reproducible
+    # builds"): build twice from two checkout paths, require byte-identical
+    # output. Covers the native host + musl builds; the release's cross-built
+    # targets go through pinned containers instead. Runs on PRs too. No cargo
+    # cache on purpose: a restored target could hand both builds the same
+    # stale artifacts and pass the comparison vacuously.
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,9 +109,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: elsewhere/second
+      # musl-tools: the musl-gcc wrapper cc-rs needs for the bundled C code.
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
       # Same flags as release.yml (only the remap source differs per
       # checkout; the fixed targets are what make the outputs comparable).
-      - name: Build twice from different paths
+      - name: Build twice from different paths (host + musl)
         run: |
           set -euo pipefail
           for dir in first elsewhere/second; do
@@ -122,16 +125,20 @@ jobs:
               export RUSTFLAGS="--remap-path-prefix=$PWD=/vwb --remap-path-prefix=$HOME/.cargo=/cargo"
               export CFLAGS="-ffile-prefix-map=$PWD=/vwb"
               cargo build --release --locked
+              cargo build --release --locked --target x86_64-unknown-linux-musl
             )
           done
       - name: Compare
         run: |
           set -euo pipefail
-          a=$(sha256sum first/target/release/vwb | cut -d' ' -f1)
-          b=$(sha256sum elsewhere/second/target/release/vwb | cut -d' ' -f1)
-          echo "first:  $a"
-          echo "second: $b"
-          if [ "$a" != "$b" ]; then
+          fail=0
+          for bin in target/release/vwb target/x86_64-unknown-linux-musl/release/vwb; do
+            a=$(sha256sum "first/$bin" | cut -d' ' -f1)
+            b=$(sha256sum "elsewhere/second/$bin" | cut -d' ' -f1)
+            echo "$bin: first=$a second=$b"
+            [ "$a" = "$b" ] || fail=1
+          done
+          if [ "$fail" != 0 ]; then
             echo "::error::builds from different paths differ — not reproducible"
             exit 1
           fi

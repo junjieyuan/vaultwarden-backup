@@ -61,32 +61,37 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned runner image: a stable build environment across release
+          # runs (README "Reproducible builds").
+          - os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             target: x86_64-unknown-linux-musl
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             target: aarch64-unknown-linux-gnu
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
-      # Reproducible-build flags (see README "Reproducible builds"): remap the
-      # checkout and the cargo home to fixed prefixes so no machine-specific
-      # path is embedded (panic locations etc.), and -ffile-prefix-map does
-      # the same for the bundled C code — the cc crate (rusqlite's SQLite,
-      # aws-lc) reads CFLAGS. Exported via $GITHUB_ENV because cargo consumes
-      # the variables literally; $HOME is expanded here. Mirrored by the
-      # `reproducible` CI job, which builds twice and compares.
+      # Reproducible-build flags — rationale in README "Reproducible builds".
+      # $GITHUB_ENV carries them to the action's step; TAR_OPTIONS works
+      # because the action packs with a plain `tar acf`, normalizing the
+      # archive without touching its flow.
       - name: Set reproducible-build flags
         run: |
           {
             echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/vwb --remap-path-prefix=$HOME/.cargo=/cargo"
             echo "CFLAGS=-ffile-prefix-map=$GITHUB_WORKSPACE=/vwb"
+            echo "TAR_OPTIONS=--mtime=@$(git log -1 --format=%ct) --owner=0 --group=0 --numeric-owner --sort=name"
           } >> "$GITHUB_ENV"
-      # taiki-e installs the rust target and, for cross-targets, the matching
-      # cross C toolchain; needed because rusqlite compiles bundled SQLite C
-      # code. --locked keeps release builds on the committed Cargo.lock.
+      # The action would `cargo install cross` (latest) itself, and the cross
+      # version selects the container image tag — pin it to keep the
+      # cross-built targets' C toolchains stable (README "Reproducible
+      # builds"). Bump deliberately, together with the image.
+      - name: Install pinned cross
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        run: cargo install cross --locked --version 0.2.5
+      # --locked keeps release builds on the committed Cargo.lock.
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: vwb
