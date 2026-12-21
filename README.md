@@ -58,7 +58,8 @@ vwb backup
 ```
 
 All options are long-only. Every option can come from the command line or
-its environment variable; the command line wins.
+its environment variable; the command line wins. All seven `--s3-*` options
+are **required** with `--target-type s3`.
 
 | Option | Env var | Meaning |
 | --- | --- | --- |
@@ -66,13 +67,13 @@ its environment variable; the command line wins.
 | `--local-source` | `VWB_LOCAL_SOURCE` | the vaultwarden data directory (contains `db.sqlite3`); a single directory — the source is always one |
 | `--target-type` | `VWB_TARGET_TYPE` | destination type(s): `local` and/or `s3` |
 | `--local-target` | `VWB_LOCAL_TARGET` | local target directory (created if missing); repeat or comma-separate (`A,B`) to deliver one copy to several local directories; the same physical directory given twice is delivered once |
-| `--s3-endpoint` | `VWB_S3_ENDPOINT` | S3-compatible endpoint URL, **required** with `--target-type s3`: self-hosted (RustFS, MinIO), S3-compatible clouds (Wasabi, Backblaze B2, Cloudflare R2) or AWS itself (`https://s3.<region>.example.com`) |
-| `--s3-region` | `VWB_S3_REGION` | region used for signing, **required** with `--target-type s3`; passed through verbatim — Cloudflare R2 uses `auto` |
-| `--s3-access-key` | `VWB_S3_ACCESS_KEY` | S3 access key, **required** with `--target-type s3` |
-| `--s3-secret-key` | `VWB_S3_SECRET_KEY` | S3 secret key, **required** with `--target-type s3` |
-| `--s3-bucket` | `VWB_S3_BUCKET` | S3 bucket name, **required** with `--target-type s3`; the bucket must already exist |
-| `--s3-prefix` | `VWB_S3_PREFIX` | object key prefix, **required** with `--target-type s3`; `/` (or the empty string) means bucket root, `weekly`/`weekly/` are the same |
-| `--s3-addressing` | `VWB_S3_ADDRESSING` | addressing style, **required** with `--target-type s3`: `virtual-hosted` (`https://<bucket>.<endpoint>/<key>`) for AWS-style endpoints, `path-style` (`https://<endpoint>/<bucket>/<key>`) for IP/self-hosted/R2 endpoints |
+| `--s3-endpoint` | `VWB_S3_ENDPOINT` | S3-compatible endpoint URL: self-hosted (RustFS, MinIO), S3-compatible clouds (Wasabi, Backblaze B2, Cloudflare R2) or AWS itself (`https://s3.<region>.example.com`) |
+| `--s3-region` | `VWB_S3_REGION` | region used for signing; passed through verbatim — Cloudflare R2 uses `auto` |
+| `--s3-access-key` | `VWB_S3_ACCESS_KEY` | S3 access key |
+| `--s3-secret-key` | `VWB_S3_SECRET_KEY` | S3 secret key |
+| `--s3-bucket` | `VWB_S3_BUCKET` | S3 bucket name; the bucket must already exist |
+| `--s3-prefix` | `VWB_S3_PREFIX` | object key prefix; `/` (or the empty string) means bucket root, `weekly`/`weekly/` are the same |
+| `--s3-addressing` | `VWB_S3_ADDRESSING` | addressing style: `virtual-hosted` (`https://<bucket>.<endpoint>/<key>`) for AWS-style endpoints, `path-style` (`https://<endpoint>/<bucket>/<key>`) for IP/self-hosted/R2 endpoints |
 | `--name` | `VWB_NAME` | archive name prefix (final file is `<name>-<YYYY-MM-DDTHH:MM:SSZ>.tgz`); at most 200 bytes, must not contain `/`, NUL or control characters (any other character, including non-ASCII, is fine) |
 | `--database-type` | `VWB_DATABASE_TYPE` | database type; only `sqlite` is supported |
 | `--encryption-type` | `VWB_ENCRYPTION_TYPE` | encryption type: `none` (plaintext) or `openpgp`; the choice is explicit so a run can never silently come out unencrypted |
@@ -215,9 +216,10 @@ treated the same; nothing is AWS-specific.
 - **The S3 target is independent:** an S3 failure (malformed endpoint, bad
   credentials, unreachable endpoint, missing bucket, present object) fails
   only the S3 target — local targets still receive the archive, and the run
-  reports the failed S3 target by name. The run aborts **before any backup
-  work** only when no target is left to receive the artifact, e.g.
-  `--target-type s3` alone.
+  reports the failed S3 target by name. With `--target-type s3` alone there
+  is no local receiver, so such a failure leaves no target and refuses the
+  run before any backup work (the rule from **Type/value cross-checks**
+  above).
 - The upload is a streaming multipart upload; the object only appears
   atomically when complete, and memory stays flat even for very large
   archives. With `--encryption-type openpgp` only the encrypted file is
