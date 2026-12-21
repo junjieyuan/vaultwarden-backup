@@ -110,10 +110,8 @@ jobs:
         with:
           path: elsewhere/second
       # musl-tools: the musl-gcc wrapper cc-rs needs for the bundled C code.
-      - name: Install musl toolchain
-        run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       # Same flags as release.yml (only the remap source differs per
       # checkout; the fixed targets are what make the outputs comparable).
       - name: Build twice from different paths (host + musl)
@@ -122,6 +120,10 @@ jobs:
           for dir in first elsewhere/second; do
             (
               cd "$dir"
+              # From inside the checkout: rustup resolves the pinned
+              # toolchain from its rust-toolchain.toml, which the checkouts
+              # carry (the job root doesn't).
+              rustup target add x86_64-unknown-linux-musl
               export RUSTFLAGS="--remap-path-prefix=$PWD=/vwb --remap-path-prefix=$HOME/.cargo=/cargo"
               export CFLAGS="-ffile-prefix-map=$PWD=/vwb"
               cargo build --release --locked
