@@ -94,3 +94,44 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --target x86_64-unknown-linux-musl --locked
+
+  reproducible:
+    # Regression guard for reproducible releases: build the release binary
+    # twice from two different checkout paths with the release flags and
+    # require byte-identical output — a path or timestamp leak introduced by
+    # a dependency or build script fails here instead of reaching a release.
+    # Runs on PRs too, so the breaking change is caught before it lands.
+    # No cargo cache on purpose: a restored target could hand both builds the
+    # same stale artifacts and pass the comparison vacuously.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: first
+      - uses: actions/checkout@v4
+        with:
+          path: elsewhere/second
+      # Same flags as release.yml (only the remap source differs per
+      # checkout; the fixed targets are what make the outputs comparable).
+      - name: Build twice from different paths
+        run: |
+          set -euo pipefail
+          for dir in first elsewhere/second; do
+            (
+              cd "$dir"
+              export RUSTFLAGS="--remap-path-prefix=$PWD=/vwb --remap-path-prefix=$HOME/.cargo=/cargo"
+              export CFLAGS="-ffile-prefix-map=$PWD=/vwb"
+              cargo build --release --locked
+            )
+          done
+      - name: Compare
+        run: |
+          set -euo pipefail
+          a=$(sha256sum first/target/release/vwb | cut -d' ' -f1)
+          b=$(sha256sum elsewhere/second/target/release/vwb | cut -d' ' -f1)
+          echo "first:  $a"
+          echo "second: $b"
+          if [ "$a" != "$b" ]; then
+            echo "::error::builds from different paths differ — not reproducible"
+            exit 1
+          fi

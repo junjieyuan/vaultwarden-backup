@@ -350,6 +350,38 @@ keys in a temporary `GNUPGHOME`).
 `rusqlite` uses the `bundled` feature (compiles SQLite; no system libsqlite
 needed).
 
+## Reproducible builds
+
+Release binaries are built so the same source tree produces the same bytes:
+no machine-specific path is embedded. Two mechanisms:
+
+- `--remap-path-prefix` rewrites the checkout and the cargo home to fixed
+  prefixes (`/vwb`, `/cargo`), so panic locations and other compiler-emitted
+  paths no longer carry the build directory or the registry path;
+- `-ffile-prefix-map` in `CFLAGS` does the same for the bundled C code
+  (SQLite, aws-lc), which the `cc` crate picks up from the environment.
+
+The flags are set in [`.github/workflows/release.yml`](.github/workflows/release.yml),
+and the `reproducible` CI job builds twice from two different checkout paths
+and requires byte-identical binaries — a leak introduced by a dependency or
+build script fails CI instead of reaching a release.
+
+To rebuild and compare against a release:
+
+```sh
+RUSTFLAGS="--remap-path-prefix=$PWD=/vwb --remap-path-prefix=$HOME/.cargo=/cargo" \
+CFLAGS="-ffile-prefix-map=$PWD=/vwb" \
+  cargo build --release --locked
+```
+
+Compare the **extracted `vwb` binary**, not the release `.tar.gz`: the
+archive's own timestamps depend on when it was packed, so only the binary
+inside is meaningful to compare.
+
+Byte-identity also requires the same rustc patch release (the
+`rust-toolchain.toml` channel tracks the latest 1.100.x) and — for the glibc
+targets — the same glibc; the musl binaries are fully static and unaffected.
+
 ## Format & lint (pre-commit)
 
 Formatting, linting and commit-message format are enforced by local
