@@ -2,7 +2,7 @@
 name = "vwb"
 version = "0.6.3"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "Backup a vaultwarden data directory to a timestamped .tgz (SQLite online backup + file tar)"
 license = "MIT"
 
