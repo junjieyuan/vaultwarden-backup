@@ -453,8 +453,22 @@ fn stream_body(mut resp: reqwest::blocking::Response, url: &str, dest: &Path) ->
 fn sha256_file(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    io::copy(&mut f, &mut hasher).with_context(|| format!("hash {}", path.display()))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    // digest 0.11 dropped Sha256's io::Write impl, so feed the hasher manually.
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("hash {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// The digest GitHub reports: `<algorithm>:<hex>`. The algorithm is
