@@ -133,7 +133,8 @@ fn make_tgz(entry_name: &str, content: &[u8]) -> Vec<u8> {
 fn digest_of(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
-    format!("sha256:{:x}", h.finalize())
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// The fake GitHub's route table for a release tagged `tag`: the
